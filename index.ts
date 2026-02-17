@@ -8,115 +8,125 @@ const anthropicModels = [] as const;
 const openaiModels = [] as const;
 
 type GModelType = (typeof googleModels)[number];
-type AModelType = (typeof openaiModels)[number];
+type AModelType = (typeof anthropicModels)[number];
 type OModelType = (typeof openaiModels)[number];
 
 type ModelType = GModelType | AModelType | OModelType;
 
-type ProviderType = "google" | "openai" | "anthropic";
+interface Provider {
+  stream(
+    model: string,
+    message: string,
+    onChunk: (text: string) => void,
+  ): Promise<void>;
+  call(model: string, message: string): Promise<string>;
+}
 
-const modelToProviderMap = new Map<ModelType, ProviderType>();
+const anthropic: Provider = {
+  async stream(model, message, onChunk) {
+    const client = new Anthropic();
+    const stream = client.messages.stream({
+      max_tokens: 1024,
+      messages: [{ role: "user", content: message }],
+      model,
+    });
+    for await (const event of stream) {
+      if (
+        event.type === "content_block_delta" &&
+        event.delta.type === "text_delta"
+      ) {
+        onChunk(event.delta.text);
+      }
+    }
+  },
+  async call(model, message) {
+    const client = new Anthropic();
+    const response = await client.messages.create({
+      max_tokens: 1024,
+      messages: [{ role: "user", content: message }],
+      model,
+    });
+    const text = response.content.find((c) => c.type === "text");
+    return text?.text ?? "";
+  },
+};
 
-googleModels.map((m) => modelToProviderMap.set(m, "google"));
-openaiModels.map((m) => modelToProviderMap.set(m, "openai"));
-anthropicModels.map((m) => modelToProviderMap.set(m, "anthropic"));
+const google: Provider = {
+  async stream(model, message, onChunk) {
+    const ai = new GoogleGenAI({ apiKey: googleApiKey });
+    const response = await ai.models.generateContentStream({
+      model,
+      contents: message,
+    });
+    for await (const chunk of response) {
+      if (chunk.text) onChunk(chunk.text);
+    }
+  },
+  async call(model, message) {
+    const ai = new GoogleGenAI({ apiKey: googleApiKey });
+    const response = await ai.models.generateContent({
+      model,
+      contents: message,
+    });
+    return response.text ?? "";
+  },
+};
+
+const openai: Provider = {
+  async stream(model, message, onChunk) {
+    const client = new OpenAI();
+    const stream = await client.responses.create({
+      model,
+      input: [{ role: "user", content: message }],
+      stream: true,
+    });
+    for await (const event of stream) {
+      if (event.type === "response.output_text.delta" && event.delta) {
+        onChunk(event.delta);
+      }
+    }
+  },
+  async call(model, message) {
+    const client = new OpenAI();
+    const response = await client.responses.create({
+      model,
+      input: [{ role: "user", content: message }],
+      stream: false,
+    });
+    return response.output_text;
+  },
+};
+
+const modelToProvider = new Map<ModelType, Provider>();
+googleModels.forEach((m) => modelToProvider.set(m, google));
+anthropicModels.forEach((m) => modelToProvider.set(m, anthropic));
+openaiModels.forEach((m) => modelToProvider.set(m, openai));
 
 async function redirect(
-  modelName: ModelType,
+  model: ModelType,
   message: string,
   streamActivated: boolean,
-): Promise<string | ReadableStream | undefined> {
-  const provider = modelToProviderMap.get(modelName);
-  if (!provider) {
-    return;
+  onChunk: (text: string) => void,
+): Promise<string> {
+  const provider = modelToProvider.get(model);
+  if (!provider) return "";
+
+  if (streamActivated) {
+    await provider.stream(model, message, onChunk);
+    return "";
   }
 
-  switch (provider) {
-    case "anthropic": {
-      const client = new Anthropic();
-
-      if (streamActivated) {
-        const response = await client.messages.create({
-          max_tokens: 1024,
-          messages: [{ role: "user", content: message }],
-          model: modelName,
-          stream: true,
-        });
-
-        return response.toReadableStream();
-      }
-
-      const response = await client.messages.create({
-        max_tokens: 1024,
-        messages: [{ role: "user", content: message }],
-        model: modelName,
-      });
-
-      const responseFromLlm = response.content.find((c) => c.type === "text");
-      return responseFromLlm?.text;
-    }
-    case "google": {
-      const ai = new GoogleGenAI({ apiKey: googleApiKey });
-
-      if (streamActivated) {
-        const response = await ai.interactions.create({
-          model: modelName,
-          input: message,
-          stream: true,
-        });
-
-        return response.toReadableStream();
-      }
-
-      const response = await ai.models.generateContent({
-        model: modelName,
-        contents: message,
-      });
-
-      return response.text;
-    }
-    case "openai": {
-      const client = new OpenAI();
-
-      if (streamActivated) {
-        const response = await client.responses.create({
-          model: modelName,
-          input: [
-            {
-              role: "user",
-              content: message,
-            },
-          ],
-          stream: true,
-        });
-
-        return response.toReadableStream();
-      } else {
-        const response = await client.responses.create({
-          model: modelName,
-          input: [
-            {
-              role: "user",
-              content: message,
-            },
-          ],
-          stream: false,
-        });
-        return response.output_text;
-      }
-    }
-    default: {
-      return undefined;
-    }
-  }
-
-  // forward the call to the right llm and respond
+  return provider.call(model, message);
 }
+
+const streamActivated = true;
+const onChunk = (text: string) => console.log(text);
 
 const response = await redirect(
   "gemini-2.5-flash",
-  "Hello who are you ",
-  false,
+  "Hello who are you, Make a long streaming tex for me",
+  streamActivated,
+  onChunk,
 );
 
-console.log(response);
+if (response) console.log(response);
