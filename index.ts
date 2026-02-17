@@ -13,31 +13,36 @@ type OModelType = (typeof openaiModels)[number];
 
 type ModelType = GModelType | AModelType | OModelType;
 
+type RedirectResult =
+  | { stream: true; body: ReadableStream<string> }
+  | { stream: false; body: string };
+
 interface Provider {
-  stream(
-    model: string,
-    message: string,
-    onChunk: (text: string) => void,
-  ): Promise<void>;
+  stream(model: string, message: string): ReadableStream<string>;
   call(model: string, message: string): Promise<string>;
 }
 
 const anthropic: Provider = {
-  async stream(model, message, onChunk) {
+  stream(model, message) {
     const client = new Anthropic();
-    const stream = client.messages.stream({
+    const sdkStream = client.messages.stream({
       max_tokens: 1024,
       messages: [{ role: "user", content: message }],
       model,
     });
-    for await (const event of stream) {
-      if (
-        event.type === "content_block_delta" &&
-        event.delta.type === "text_delta"
-      ) {
-        onChunk(event.delta.text);
-      }
-    }
+    return new ReadableStream<string>({
+      async start(controller) {
+        for await (const event of sdkStream) {
+          if (
+            event.type === "content_block_delta" &&
+            event.delta.type === "text_delta"
+          ) {
+            controller.enqueue(event.delta.text);
+          }
+        }
+        controller.close();
+      },
+    });
   },
   async call(model, message) {
     const client = new Anthropic();
@@ -52,15 +57,20 @@ const anthropic: Provider = {
 };
 
 const google: Provider = {
-  async stream(model, message, onChunk) {
+  stream(model, message) {
     const ai = new GoogleGenAI({ apiKey: googleApiKey });
-    const response = await ai.models.generateContentStream({
-      model,
-      contents: message,
+    return new ReadableStream<string>({
+      async start(controller) {
+        const response = await ai.models.generateContentStream({
+          model,
+          contents: message,
+        });
+        for await (const chunk of response) {
+          if (chunk.text) controller.enqueue(chunk.text);
+        }
+        controller.close();
+      },
     });
-    for await (const chunk of response) {
-      if (chunk.text) onChunk(chunk.text);
-    }
   },
   async call(model, message) {
     const ai = new GoogleGenAI({ apiKey: googleApiKey });
@@ -73,18 +83,23 @@ const google: Provider = {
 };
 
 const openai: Provider = {
-  async stream(model, message, onChunk) {
+  stream(model, message) {
     const client = new OpenAI();
-    const stream = await client.responses.create({
-      model,
-      input: [{ role: "user", content: message }],
-      stream: true,
+    return new ReadableStream<string>({
+      async start(controller) {
+        const stream = await client.responses.create({
+          model,
+          input: [{ role: "user", content: message }],
+          stream: true,
+        });
+        for await (const event of stream) {
+          if (event.type === "response.output_text.delta" && event.delta) {
+            controller.enqueue(event.delta);
+          }
+        }
+        controller.close();
+      },
     });
-    for await (const event of stream) {
-      if (event.type === "response.output_text.delta" && event.delta) {
-        onChunk(event.delta);
-      }
-    }
   },
   async call(model, message) {
     const client = new OpenAI();
@@ -106,27 +121,30 @@ async function redirect(
   model: ModelType,
   message: string,
   streamActivated: boolean,
-  onChunk: (text: string) => void,
-): Promise<string> {
+): Promise<RedirectResult> {
   const provider = modelToProvider.get(model);
-  if (!provider) return "";
+  if (!provider) return { stream: false, body: "" };
 
   if (streamActivated) {
-    await provider.stream(model, message, onChunk);
-    return "";
+    return { stream: true, body: provider.stream(model, message) };
   }
 
-  return provider.call(model, message);
+  return { stream: false, body: await provider.call(model, message) };
 }
 
 const streamActivated = true;
-const onChunk = (text: string) => console.log(text);
 
-const response = await redirect(
+const result = await redirect(
   "gemini-2.5-flash",
   "Hello who are you, Make a long streaming tex for me",
   streamActivated,
-  onChunk,
 );
 
-if (response) console.log(response);
+if (result.stream) {
+  for await (const chunk of result.body) {
+    process.stdout.write(chunk);
+  }
+} else {
+  console.log(result.body);
+}
+console.log();
