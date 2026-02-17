@@ -1,5 +1,5 @@
 {
-  "name": "test",
+  "name": "simple-llm-router",
   "module": "index.ts",
   "type": "module",
   "private": true,
